@@ -18,17 +18,30 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// Types and constants only: libpulse is never linked, and every call into it
+// goes through PulseApi, since this library defines some of the same names.
+#include <pulse/context.h>
+#include <pulse/def.h>
+#include <pulse/error.h>
+#include <pulse/introspect.h>
+#include <pulse/operation.h>
+#include <pulse/stream.h>
+#include <pulse/subscribe.h>
 
 namespace {
 
@@ -82,6 +95,25 @@ constexpr std::uint64_t kMaximumStreams = 4096;
 constexpr std::size_t kMaximumTreeDepth = 64;
 // A duplicate start after this long without soundshare audio is forwarded.
 constexpr std::chrono::milliseconds kSilenceBeforeRestart{500};
+// Discord subscribes this handler with its PulseAudioController as userdata, and
+// calls MonitorSinkInput on that controller to capture a sink input it has not
+// seen since sharing started. It never captures a sink input it has seen again,
+// even after it was removed, so the recapture calls MonitorSinkInput itself.
+constexpr std::string_view kOnPulseAudioEventSymbol =
+    "_ZN7discord5media10soundshare20PulseAudioController17OnPulseAudioEventEP10pa_context26pa_subscription_event_typejPv";
+constexpr std::string_view kMonitorSinkInputSymbol =
+    "_ZN7discord5media10soundshare20PulseAudioController16MonitorSinkInputEPK18pa_sink_input_info";
+// Discord's voice module has to import these for the recapture to work.
+constexpr std::array<std::string_view, 4> kRecaptureImports = {
+    "pa_context_set_subscribe_callback",
+    "pa_context_get_sink_input_info",
+    "pa_stream_set_monitor_stream",
+    "pa_stream_connect_record",
+};
+// The recapture gives Discord's captures a state callback, so the module must set none.
+constexpr std::string_view kStateCallbackImport = "pa_stream_set_state_callback";
+// New captures for one sink input that may fail in a row before it is left alone.
+constexpr unsigned kMaximumRecaptures = 3;
 
 using DlopenFn = void* (*)(const char*, int);
 using SignalOnSoundshareFn = void (*)(void*, bool);
@@ -135,8 +167,67 @@ struct RingState {
   ReadAvailableFn original = nullptr;
 };
 
+// The libpulse functions the recapture calls or forwards to, from libpulse itself.
+struct PulseApi {
+  decltype(&::pa_context_set_subscribe_callback) set_subscribe_callback = nullptr;
+  decltype(&::pa_context_get_sink_input_info) get_sink_input_info = nullptr;
+  decltype(&::pa_context_errno) context_errno = nullptr;
+  decltype(&::pa_operation_unref) operation_unref = nullptr;
+  decltype(&::pa_stream_connect_record) connect_record = nullptr;
+  decltype(&::pa_stream_disconnect) disconnect = nullptr;
+  decltype(&::pa_stream_set_state_callback) set_state_callback = nullptr;
+  decltype(&::pa_stream_get_state) get_state = nullptr;
+  decltype(&::pa_stream_get_monitor_stream) get_monitor_stream = nullptr;
+  decltype(&::pa_stream_get_context) get_context = nullptr;
+  decltype(&::pa_strerror) strerror = nullptr;
+
+  bool Complete() const {
+    return set_subscribe_callback && get_sink_input_info && context_errno && operation_unref &&
+        connect_record && disconnect && set_state_callback && get_state && get_monitor_stream &&
+        get_context && strerror;
+  }
+};
+
+// Discord's own handler of a context's events, which the recapture wraps.
+struct Subscription {
+  pa_context_subscribe_cb_t callback = nullptr;
+  void* userdata = nullptr;
+};
+
+// A capture of |sink_input| that failed. |stream| is only compared, never used.
+struct FailedCapture {
+  pa_context* context = nullptr;
+  std::uint32_t sink_input = PA_INVALID_INDEX;
+  const pa_stream* stream = nullptr;
+};
+
+using MonitorSinkInputFn = void (*)(void* controller, const pa_sink_input_info* info);
+
+// Link-time addresses of the two PulseAudioController functions the recapture uses.
+struct RecaptureSymbols {
+  std::uintptr_t on_pulse_audio_event = 0;
+  std::uintptr_t monitor_sink_input = 0;
+};
+
+struct RecaptureState {
+  std::atomic<bool> installed{false};
+  std::atomic<bool> failed{false};
+  // Set before |installed|, and read only once it is.
+  pa_context_subscribe_cb_t on_pulse_audio_event = nullptr;
+  MonitorSinkInputFn monitor_sink_input = nullptr;
+  std::atomic<std::uint64_t> failed_count{0};
+  std::atomic<std::uint64_t> recaptured_count{0};
+  // Guards the containers. It is never held while Discord or libpulse runs.
+  std::mutex mutex;
+  std::unordered_map<pa_context*, Subscription> subscriptions;
+  std::vector<FailedCapture> failures;
+  // New captures made for a sink input since one of its captures last started.
+  std::map<std::pair<pa_context*, std::uint32_t>, unsigned> attempts;
+};
+
 HookState g_state;
 RingState g_ring;
+RecaptureState g_recapture;
 
 bool DebugEnabled() {
   const char* value = std::getenv("DISCORD_SOUNDSHARE_FIX_DEBUG");
@@ -150,6 +241,11 @@ bool Disabled() {
 
 bool RingDisabled() {
   const char* value = std::getenv("DISCORD_SOUNDSHARE_FIX_RING_DISABLE");
+  return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+bool RecaptureDisabled() {
+  const char* value = std::getenv("DISCORD_SOUNDSHARE_FIX_RECAPTURE_DISABLE");
   return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
@@ -341,6 +437,76 @@ std::optional<RingLayout> MatchReadAvailable(
       .map_end = static_cast<std::uint32_t>(map_begin + 8),
       .read_counter = static_cast<std::uint32_t>(read_counter),
       .stream_is_corked = stream_is_corked,
+  };
+}
+
+// The recapture relies on how the voice module talks to libpulse: it must use
+// every function in kRecaptureImports, and never set a stream state callback,
+// or the one the recapture adds to its captures would replace Discord's.
+bool CheckRecaptureImports(const std::vector<std::uint8_t>& bytes, std::string* error) {
+  const auto* header = ObjectAt<Elf64_Ehdr>(bytes, 0);
+  if (header == nullptr || std::memcmp(header->e_ident, ELFMAG, SELFMAG) != 0 ||
+      header->e_ident[EI_CLASS] != ELFCLASS64 || header->e_shentsize != sizeof(Elf64_Shdr)) {
+    *error = "discord_voice.node is not a supported ELF64 object";
+    return false;
+  }
+  const auto* sections = ObjectAt<Elf64_Shdr>(bytes, header->e_shoff, header->e_shnum);
+  if (sections == nullptr) {
+    *error = "ELF section table is outside discord_voice.node";
+    return false;
+  }
+
+  std::array<bool, kRecaptureImports.size()> imported{};
+  bool sets_state_callback = false;
+  for (std::size_t section_index = 0; section_index < header->e_shnum; ++section_index) {
+    const Elf64_Shdr& symbol_section = sections[section_index];
+    if (symbol_section.sh_type != SHT_DYNSYM || symbol_section.sh_entsize != sizeof(Elf64_Sym) ||
+        symbol_section.sh_link >= header->e_shnum) {
+      continue;
+    }
+    const Elf64_Shdr& string_section = sections[symbol_section.sh_link];
+    const std::size_t symbol_count = symbol_section.sh_size / sizeof(Elf64_Sym);
+    const auto* symbols = ObjectAt<Elf64_Sym>(bytes, symbol_section.sh_offset, symbol_count);
+    const auto* strings = ObjectAt<char>(bytes, string_section.sh_offset, string_section.sh_size);
+    if (symbols == nullptr || strings == nullptr) continue;
+
+    for (std::size_t symbol_index = 0; symbol_index < symbol_count; ++symbol_index) {
+      const Elf64_Sym& symbol = symbols[symbol_index];
+      if (symbol.st_shndx != SHN_UNDEF || symbol.st_name >= string_section.sh_size) continue;
+      const char* name = strings + symbol.st_name;
+      if (std::memchr(name, '\0', string_section.sh_size - symbol.st_name) == nullptr) continue;
+      const std::string_view imported_name(name);
+      if (imported_name == kStateCallbackImport) sets_state_callback = true;
+      for (std::size_t index = 0; index < kRecaptureImports.size(); ++index) {
+        if (imported_name == kRecaptureImports[index]) imported[index] = true;
+      }
+    }
+  }
+
+  if (sets_state_callback) {
+    *error = "discord_voice.node sets stream state callbacks of its own";
+    return false;
+  }
+  for (std::size_t index = 0; index < kRecaptureImports.size(); ++index) {
+    if (!imported[index]) {
+      *error = std::string("discord_voice.node does not import ") + std::string(kRecaptureImports[index]);
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<RecaptureSymbols> CheckRecapture(const std::vector<std::uint8_t>& bytes, std::string* error) {
+  if (!CheckRecaptureImports(bytes, error)) return std::nullopt;
+  const auto event = FindFunctionSymbol(
+      bytes, kOnPulseAudioEventSymbol, "PulseAudioController::OnPulseAudioEvent()", error);
+  if (!event) return std::nullopt;
+  const auto monitor = FindFunctionSymbol(
+      bytes, kMonitorSinkInputSymbol, "PulseAudioController::MonitorSinkInput()", error);
+  if (!monitor) return std::nullopt;
+  return RecaptureSymbols{
+      .on_pulse_audio_event = event->virtual_address,
+      .monitor_sink_input = monitor->virtual_address,
   };
 }
 
@@ -778,13 +944,171 @@ bool HookIntact(const InlineHook& hook) {
   return intact;
 }
 
+template <typename Fn>
+void ResolveFunction(void* handle, const char* name, Fn* function) {
+  void* symbol = dlsym(handle, name);
+  static_assert(sizeof(*function) == sizeof(symbol));
+  std::memcpy(function, &symbol, sizeof(symbol));
+}
+
+// Discord's voice module loads libpulse into its own local scope, which
+// RTLD_NEXT does not search. Whoever calls one of the functions this library
+// defines has libpulse loaded already, so it is looked up by its soname.
+const PulseApi& Pulse() {
+  static const PulseApi api = [] {
+    const DlopenFn real_dlopen = ResolveDlopen();
+    void* handle = real_dlopen ? real_dlopen("libpulse.so.0", RTLD_LAZY | RTLD_NOLOAD) : nullptr;
+    if (handle == nullptr) handle = RTLD_NEXT;
+    PulseApi resolved;
+    ResolveFunction(handle, "pa_context_set_subscribe_callback", &resolved.set_subscribe_callback);
+    ResolveFunction(handle, "pa_context_get_sink_input_info", &resolved.get_sink_input_info);
+    ResolveFunction(handle, "pa_context_errno", &resolved.context_errno);
+    ResolveFunction(handle, "pa_operation_unref", &resolved.operation_unref);
+    ResolveFunction(handle, "pa_stream_connect_record", &resolved.connect_record);
+    ResolveFunction(handle, "pa_stream_disconnect", &resolved.disconnect);
+    ResolveFunction(handle, "pa_stream_set_state_callback", &resolved.set_state_callback);
+    ResolveFunction(handle, "pa_stream_get_state", &resolved.get_state);
+    ResolveFunction(handle, "pa_stream_get_monitor_stream", &resolved.get_monitor_stream);
+    ResolveFunction(handle, "pa_stream_get_context", &resolved.get_context);
+    ResolveFunction(handle, "pa_strerror", &resolved.strerror);
+    return resolved;
+  }();
+  return api;
+}
+
+bool CalledFromVoiceModule(const void* return_address) {
+  Dl_info info{};
+  return dladdr(return_address, &info) != 0 && IsVoiceModule(info.dli_fname);
+}
+
+bool RecaptureActive() {
+  return g_recapture.installed.load(std::memory_order_acquire);
+}
+
+bool SameCapture(const FailedCapture& failure, pa_context* context, std::uint32_t sink_input) {
+  return failure.context == context && failure.sink_input == sink_input;
+}
+
+// Called with g_recapture.mutex held.
+bool HasFailedCapture(pa_context* context, std::uint32_t sink_input) {
+  return std::any_of(g_recapture.failures.begin(), g_recapture.failures.end(),
+                     [&](const FailedCapture& failure) { return SameCapture(failure, context, sink_input); });
+}
+
+// Called with g_recapture.mutex held.
+void ForgetFailedCapture(pa_context* context, std::uint32_t sink_input) {
+  std::erase_if(g_recapture.failures,
+                [&](const FailedCapture& failure) { return SameCapture(failure, context, sink_input); });
+}
+
+pa_subscription_event_type_t SinkInputEvent(unsigned type) {
+  return static_cast<pa_subscription_event_type_t>(PA_SUBSCRIPTION_EVENT_SINK_INPUT | type);
+}
+
+// A capture that starts clears the sink input's attempts; one that fails is
+// kept until its sink input plays again, is removed, or Discord lets it go.
+void CaptureStateChanged(pa_stream* stream, void*) {
+  const PulseApi& pulse = Pulse();
+  const pa_stream_state_t state = pulse.get_state(stream);
+  if (state != PA_STREAM_READY && state != PA_STREAM_FAILED) return;
+  pa_context* context = pulse.get_context(stream);
+  const std::uint32_t sink_input = pulse.get_monitor_stream(stream);
+  if (sink_input == PA_INVALID_INDEX) return;
+  {
+    std::scoped_lock lock(g_recapture.mutex);
+    if (state == PA_STREAM_READY) {
+      g_recapture.attempts.erase({context, sink_input});
+      return;
+    }
+    ForgetFailedCapture(context, sink_input);
+    g_recapture.failures.push_back({context, sink_input, stream});
+  }
+  const std::uint64_t failed = g_recapture.failed_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  Log(false, "capture of sink input %u failed: %s (%llu total)",
+      sink_input, pulse.strerror(pulse.context_errno(context)), static_cast<unsigned long long>(failed));
+}
+
+// The answer to a sink input whose capture failed changing. Once it plays,
+// Discord is told it went away, which drops the failed capture, and its
+// controller captures it as it captures a new one.
+void FailedSinkInputInfo(pa_context* context, const pa_sink_input_info* info, int eol, void*) {
+  if (eol != 0 || info == nullptr || info->corked) return;
+  const std::uint32_t sink_input = info->index;
+  Subscription discord;
+  {
+    std::scoped_lock lock(g_recapture.mutex);
+    if (!HasFailedCapture(context, sink_input)) return;
+    ForgetFailedCapture(context, sink_input);
+    unsigned& attempts = g_recapture.attempts[{context, sink_input}];
+    if (attempts >= kMaximumRecaptures) {
+      Log(true, "sink input %u keeps failing to be captured; leaving it", sink_input);
+      return;
+    }
+    ++attempts;
+    const auto found = g_recapture.subscriptions.find(context);
+    if (found == g_recapture.subscriptions.end()) return;
+    discord = found->second;
+  }
+  const std::uint64_t recaptured = g_recapture.recaptured_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  Log(false, "sink input %u plays again; capturing it anew (%llu total)",
+      sink_input, static_cast<unsigned long long>(recaptured));
+  // OnSinkDeleted disconnects the failed capture, which fails, and forgets it
+  // either way. The subscription was only wrapped for OnPulseAudioEvent, so its
+  // userdata is the controller.
+  discord.callback(context, SinkInputEvent(PA_SUBSCRIPTION_EVENT_REMOVE), sink_input, discord.userdata);
+  g_recapture.monitor_sink_input(discord.userdata, info);
+}
+
+// Wraps Discord's handler of the context's events. A sink input that is
+// uncorked changes, so a change to one with a failed capture is checked.
+void SubscriptionEvent(pa_context* context, pa_subscription_event_type_t type, std::uint32_t index, void*) {
+  Subscription discord;
+  bool check = false;
+  {
+    std::scoped_lock lock(g_recapture.mutex);
+    const auto found = g_recapture.subscriptions.find(context);
+    if (found != g_recapture.subscriptions.end()) discord = found->second;
+    const unsigned facility = type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+    const unsigned kind = type & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
+    if (facility == PA_SUBSCRIPTION_EVENT_SINK_INPUT && kind == PA_SUBSCRIPTION_EVENT_REMOVE) {
+      ForgetFailedCapture(context, index);
+      g_recapture.attempts.erase({context, index});
+    } else if (facility == PA_SUBSCRIPTION_EVENT_SINK_INPUT && kind == PA_SUBSCRIPTION_EVENT_CHANGE) {
+      check = HasFailedCapture(context, index);
+    }
+  }
+  if (discord.callback != nullptr) discord.callback(context, type, index, discord.userdata);
+  if (!check) return;
+  const PulseApi& pulse = Pulse();
+  if (pa_operation* operation = pulse.get_sink_input_info(context, index, &FailedSinkInputInfo, nullptr)) {
+    pulse.operation_unref(operation);
+  }
+}
+
+bool InstallRecapture(const std::vector<std::uint8_t>& file, std::uintptr_t load_bias, std::string* error) {
+  const auto symbols = CheckRecapture(file, error);
+  if (!symbols) return false;
+  if (!Pulse().Complete()) {
+    *error = "libpulse functions could not be resolved";
+    return false;
+  }
+  g_recapture.on_pulse_audio_event =
+      reinterpret_cast<pa_context_subscribe_cb_t>(load_bias + symbols->on_pulse_audio_event);
+  g_recapture.monitor_sink_input = reinterpret_cast<MonitorSinkInputFn>(load_bias + symbols->monitor_sink_input);
+  g_recapture.installed.store(true, std::memory_order_release);
+  Log(false, "captures of paused streams are made again once they play");
+  return true;
+}
+
 void TryInstallForHandle(const char* requested_path, void* handle) {
   if (handle == nullptr || Disabled()) return;
 
   std::scoped_lock lock(g_state.install_mutex);
   const bool want_ring = !g_ring.installed.load(std::memory_order_acquire) &&
       !g_ring.failed.load() && !RingDisabled();
-  if (g_state.installed.load(std::memory_order_acquire) && !want_ring) return;
+  const bool want_recapture = !g_recapture.installed.load(std::memory_order_acquire) &&
+      !g_recapture.failed.load() && !RecaptureDisabled();
+  if (g_state.installed.load(std::memory_order_acquire) && !want_ring && !want_recapture) return;
 
   struct link_map* map = nullptr;
   if (dlinfo(handle, RTLD_DI_LINKMAP, &map) != 0 || map == nullptr) {
@@ -799,6 +1123,7 @@ void TryInstallForHandle(const char* requested_path, void* handle) {
   if (!file) {
     if (!g_state.installed.load(std::memory_order_acquire)) g_state.failed.store(true);
     if (want_ring) g_ring.failed.store(true);
+    if (want_recapture) g_recapture.failed.store(true);
     Log(true, "patch skipped safely: %s", error.c_str());
     return;
   }
@@ -814,9 +1139,75 @@ void TryInstallForHandle(const char* requested_path, void* handle) {
     g_ring.failed.store(true);
     Log(true, "late-stream realignment skipped safely: %s", error.c_str());
   }
+  // Independent of both hooks: it patches no code, only wraps libpulse calls.
+  error.clear();
+  if (want_recapture && !InstallRecapture(*file, load_bias, &error)) {
+    g_recapture.failed.store(true);
+    Log(true, "recapture of paused streams skipped safely: %s", error.c_str());
+  }
 }
 
 }  // namespace
+
+// Discord's voice module links libpulse directly, so its calls of these reach
+// this library first. Calls from anywhere else are passed straight through.
+extern "C" __attribute__((visibility("default"))) void pa_context_set_subscribe_callback(
+    pa_context* context, pa_context_subscribe_cb_t callback, void* userdata) {
+  const PulseApi& pulse = Pulse();
+  if (pulse.set_subscribe_callback == nullptr) {
+    Log(true, "cannot resolve pa_context_set_subscribe_callback");
+    return;
+  }
+  // Only Discord's own handler, whose userdata is known to be its controller.
+  const bool wrap = callback != nullptr && RecaptureActive() &&
+      callback == g_recapture.on_pulse_audio_event;
+  {
+    // A handler set anew starts afresh, even for a context at a reused address.
+    std::scoped_lock lock(g_recapture.mutex);
+    std::erase_if(g_recapture.failures,
+                  [context](const FailedCapture& failure) { return failure.context == context; });
+    std::erase_if(g_recapture.attempts, [context](const auto& entry) { return entry.first.first == context; });
+    if (wrap) {
+      g_recapture.subscriptions[context] = {callback, userdata};
+    } else {
+      g_recapture.subscriptions.erase(context);
+    }
+  }
+  if (wrap) {
+    pulse.set_subscribe_callback(context, &SubscriptionEvent, nullptr);
+  } else {
+    pulse.set_subscribe_callback(context, callback, userdata);
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int pa_stream_connect_record(
+    pa_stream* stream, const char* device, const pa_buffer_attr* attributes, pa_stream_flags_t flags) {
+  const PulseApi& pulse = Pulse();
+  if (pulse.connect_record == nullptr) {
+    Log(true, "cannot resolve pa_stream_connect_record");
+    return -PA_ERR_NOTIMPLEMENTED;
+  }
+  // A capture of one sink input, as Discord makes for every captured app.
+  if (RecaptureActive() && CalledFromVoiceModule(__builtin_return_address(0)) &&
+      pulse.get_monitor_stream(stream) != PA_INVALID_INDEX) {
+    pulse.set_state_callback(stream, &CaptureStateChanged, nullptr);
+  }
+  return pulse.connect_record(stream, device, attributes, flags);
+}
+
+extern "C" __attribute__((visibility("default"))) int pa_stream_disconnect(pa_stream* stream) {
+  const PulseApi& pulse = Pulse();
+  if (pulse.disconnect == nullptr) {
+    Log(true, "cannot resolve pa_stream_disconnect");
+    return -PA_ERR_NOTIMPLEMENTED;
+  }
+  if (RecaptureActive() && CalledFromVoiceModule(__builtin_return_address(0))) {
+    std::scoped_lock lock(g_recapture.mutex);
+    std::erase_if(g_recapture.failures,
+                  [stream](const FailedCapture& failure) { return failure.stream == stream; });
+  }
+  return pulse.disconnect(stream);
+}
 
 // Read-only, versioned ABI. Never installs a hook or exposes addresses to JS.
 // 0 waiting, 1 active, 2 install failed, 3 disabled, 4 hook no longer intact.
@@ -846,6 +1237,17 @@ extern "C" __attribute__((visibility("default"))) int discord_soundshare_fix_rin
   if (Disabled() || RingDisabled()) return 3;
   if (!g_ring.installed.load(std::memory_order_acquire)) return g_ring.failed.load() ? 2 : 0;
   return HookIntact(g_ring.hook) ? 1 : 4;
+}
+
+// Read-only, versioned ABI for captures made again once a paused stream plays.
+// 0 waiting, 1 active, 2 unsupported build, 3 disabled.
+extern "C" __attribute__((visibility("default"))) int discord_soundshare_fix_recapture_status_v1(
+    std::uint64_t* recaptured, std::uint64_t* failed_captures) {
+  if (recaptured) *recaptured = g_recapture.recaptured_count.load(std::memory_order_relaxed);
+  if (failed_captures) *failed_captures = g_recapture.failed_count.load(std::memory_order_relaxed);
+  if (Disabled() || RecaptureDisabled()) return 3;
+  if (!g_recapture.installed.load(std::memory_order_acquire)) return g_recapture.failed.load() ? 2 : 0;
+  return 1;
 }
 
 extern "C" __attribute__((visibility("default"))) void* dlopen(const char* filename, int flags) {
@@ -907,6 +1309,27 @@ extern "C" __attribute__((visibility("default"))) int discord_soundshare_fix_ins
     if (symbol && MatchReadAvailable(*file, *symbol, &error) &&
         FindSafePatchSize(file->data() + symbol->file_offset,
                           std::min(symbol->size, kMaximumPatchSize), &error)) {
+      if (error_buffer != nullptr && error_buffer_size > 0) error_buffer[0] = '\0';
+      return 0;
+    }
+  }
+
+  if (error_buffer != nullptr && error_buffer_size > 0) {
+    std::snprintf(error_buffer, error_buffer_size, "%s", error.c_str());
+  }
+  return 1;
+}
+
+// Offline check for the recapture of paused streams; 0 when the build is supported.
+extern "C" __attribute__((visibility("default"))) int discord_soundshare_fix_inspect_recapture(
+    const char* module_path,
+    char* error_buffer,
+    std::size_t error_buffer_size) {
+  std::string error;
+  if (module_path == nullptr) {
+    error = "module path is missing";
+  } else if (const auto file = ReadFile(module_path, &error)) {
+    if (CheckRecapture(*file, &error)) {
       if (error_buffer != nullptr && error_buffer_size > 0) error_buffer[0] = '\0';
       return 0;
     }

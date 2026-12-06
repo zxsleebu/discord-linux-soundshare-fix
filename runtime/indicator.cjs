@@ -27,12 +27,18 @@ function describeStatus(status) {
     3: "Late-stream fix: disabled",
     4: "Late-stream fix: hook missing or modified",
   }[status?.ringState];
+  // So is capturing paused streams again.
+  const recapture = {
+    1: `Paused streams captured again: ${count(status?.recaptured)}`,
+    2: "Paused-stream fix: unsupported build",
+    3: "Paused-stream fix: disabled",
+  }[status?.recaptureState];
   return {
     kind, color: COLORS[kind],
     text: `Soundshare Fix\n${message}` + (status?.state === 1
       ? `\nSignals: ${count(status.hits)} · blocked restarts: ${count(status.blocked)}` +
         (status.silentRestarts !== undefined ? `\nRestarts after silence: ${count(status.silentRestarts)}` : "") +
-        (ring ? `\n${ring}` : "") : ""),
+        (ring ? `\n${ring}` : "") + (recapture ? `\n${recapture}` : "") : ""),
   };
 }
 

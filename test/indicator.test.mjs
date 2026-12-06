@@ -29,6 +29,17 @@ test("restarts let through after silence are counted when reported", () => {
     /blocked restarts: 1\nRestarts after silence: 2/);
   assert.doesNotMatch(describeStatus({ state: 1, hits: 5, blocked: 1 }).text, /silence/);
 });
+test("paused streams captured again add the last line without changing the dot", () => {
+  const active = describeStatus({ state: 1, hits: 4, blocked: 1, ringState: 1, realigned: 3, recaptureState: 1, recaptured: 2 });
+  assert.equal(active.kind, "active");
+  assert.match(active.text, /\nLate streams realigned: 3\nPaused streams captured again: 2$/);
+  const unsupported = describeStatus({ state: 1, hits: 4, blocked: 1, recaptureState: 2 });
+  assert.equal(unsupported.kind, "active");
+  assert.match(unsupported.text, /Paused-stream fix: unsupported build$/);
+  assert.match(describeStatus({ state: 1, hits: 0, blocked: 0, recaptureState: 3 }).text, /Paused-stream fix: disabled$/);
+  assert.doesNotMatch(describeStatus({ state: 1, hits: 0, blocked: 0, recaptureState: 0 }).text, /Paused/);
+  assert.doesNotMatch(describeStatus({ state: 2, recaptureState: 1, recaptured: 2 }).text, /Paused/);
+});
 test("exact accessible button names, never substring or class guesses", () => {
   for (const name of ["Stop Streaming", "Share Your Screen", "Остановить трансляцию"]) {
     assert.equal(isShareButton({ getAttribute: () => name }), true);
