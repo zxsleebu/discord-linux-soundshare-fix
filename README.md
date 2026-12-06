@@ -5,8 +5,9 @@
 [![Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-fcc624?logo=linux&logoColor=black)](#compatibility)
 
 Prevents Discord screen-share audio from dropping out when PipeWire or
-PulseAudio creates a new audio node on Linux, and from reaching viewers about a
-second late when an application's stream starts behind Discord's mixer.
+PulseAudio creates a new audio node on Linux, from reaching viewers about a
+second late when an application's stream starts behind Discord's mixer, and
+from leaving out an application that was paused when sharing started.
 
 Discord normally treats every newly monitored sink input as a fresh successful
 soundshare start. That duplicate notification reaches
@@ -30,6 +31,13 @@ Discord's own bookkeeping and stays about one second late until it is paused
 again; a video player is the usual victim. The second hook moves such a stream
 to the reader, as Discord itself does when a stream is uncorked. See
 [late streams](#late-streams-in-the-soundshare-mixer).
+
+An application can also go missing from the share altogether. If sharing
+starts while its stream is paused, PipeWire never connects Discord's capture of
+it, and `pipewire-pulse` drops that capture after about 35 seconds. Discord does
+not notice, so when the application plays again, viewers hear nothing from it
+until the share is restarted. The fix has Discord capture the stream again once
+it plays. See [paused streams](#paused-streams).
 
 The default installer hooks Discord only in memory. It does not modify
 `discord_voice.node`, Discord's JavaScript, or any system file. The optional
@@ -58,8 +66,9 @@ Clicks still reach the original button, including **Stop Streaming**.
 
 The tooltip reports signal calls and suppressed duplicate restarts in this renderer
 process, not just the current stream. Zero suppressed restarts is normal. Further
-lines count restarts forwarded after silence and late streams moved back to the
-mixer's reader, or say why that hook is inactive; they never change the dot color. Green does not prove audio quality,
+lines count restarts forwarded after silence, late streams moved back to the
+mixer's reader, and paused streams captured again, or say why one of those fixes
+is inactive; they never change the dot color. Green does not prove audio quality,
 A/V sync, or delivery to viewers.
 
 The UI uses a separate, read-only Node-API bridge to the already-loaded preload
@@ -161,8 +170,10 @@ The installer supports Stable, Canary, and PTB desktop entries. To select one:
 
 ### Build from source
 
-Requirements: Linux x86_64, Node.js 20 or newer, Python, a C++20 compiler, and
-`make`.
+Requirements: Linux x86_64, Node.js 20 or newer, Python, a C++20 compiler,
+`make`, and the PulseAudio client headers (`libpulse-dev` on Debian and Ubuntu,
+`libpulse` on Arch, `pulseaudio-libs-devel` on Fedora). The library uses their
+types only and does not link libpulse.
 
 ```bash
 git clone https://github.com/zxsleebu/discord-linux-soundshare-fix.git
@@ -229,6 +240,7 @@ The same resolver has been checked against:
 | Canary 1.0.1773 | Linux x86_64 | Compatible, symbol `0x3c14f0` |
 | Stable 1.0.164 | Linux x86_64 | Compatible, symbol `0x3ce1d0`; late-stream hook compatible |
 | Canary 1.0.2165 | Linux x86_64 | Compatible, symbol `0x3cda90`; late-stream hook compatible |
+| Stable 1.0.172 | Linux x86_64 | Compatible, symbol `0x3c8cc0`; late-stream hook and paused-stream recapture compatible |
 
 The late-stream hook is stricter, because it reads Discord's mixer state.
 `PulseAudioController::ReadAvailable()` must match a byte template of the
@@ -252,9 +264,10 @@ node ./bin/discord-soundshare-fix.mjs uninstall
 Uninstall verifies the managed files, restores pre-existing user/autostart
 entries byte-for-byte, and removes generated overrides and the payload.
 
-Set `DISCORD_SOUNDSHARE_FIX_DISABLE=1` to load Discord without activating either
-hook, or `DISCORD_SOUNDSHARE_FIX_RING_DISABLE=1` to keep only the restart fix.
-For runtime messages and the counters, launch once with:
+Set `DISCORD_SOUNDSHARE_FIX_DISABLE=1` to load Discord without any part of the
+fix. `DISCORD_SOUNDSHARE_FIX_RING_DISABLE=1` turns off only the late-stream hook,
+and `DISCORD_SOUNDSHARE_FIX_RECAPTURE_DISABLE=1` only the capture of paused
+streams. For runtime messages and the counters, launch once with:
 
 ```bash
 DISCORD_SOUNDSHARE_FIX_DEBUG=1 \
@@ -262,9 +275,9 @@ DISCORD_SOUNDSHARE_FIX_DEBUG=1 \
   /usr/bin/discord
 ```
 
-Release archives also contain an offline compatibility inspector. A second
-`ring-realign` line reports the late-stream hook; it does not change the exit
-status:
+Release archives also contain an offline compatibility inspector. A
+`ring-realign` line reports the late-stream hook and a `recapture` line the
+capture of paused streams; neither changes the exit status:
 
 ```bash
 ./dist/discord_soundshare_fix_inspect \
@@ -292,6 +305,8 @@ sudo python3 scripts/soundshare-ring-snapshot.py --watch | tee -i ~/soundshare-r
   unknown instructions in the overwritten prologue.
 - Loaded bytes must match the ELF file before memory is changed.
 - The trampoline jump preserves every CPU register.
+- The libpulse calls the library defines change behavior only when
+  `discord_voice.node` makes them; every other caller reaches libpulse unchanged.
 - Desktop writes are atomic and pre-existing user files are backed up.
 - Unrecognized updates fail closed.
 
@@ -330,6 +345,52 @@ Before Discord computes the minimum, the hook moves every active stream that is
 behind the reader up to the reader. It skips corked streams just as Discord does,
 and it changes only the counter with an atomic compare-and-swap. Samples the
 stream had already written behind the reader may still play once, a lap later.
+
+## Paused streams
+
+When sharing starts, `PulseAudioController` opens one record stream per sink
+input and points it at that sink input with `pa_stream_set_monitor_stream`.
+PipeWire connects such a capture only while the stream it monitors runs. If a
+player is paused (corked) at that moment, the capture waits, and `pipewire-pulse`
+gives up on it after about 35 seconds; its journal then shows
+`[discord_capture] timeout on stream`. Discord sets no state callback on its
+captures, so it never learns this:
+
+```text
+share starts while the player is corked
+  → SinkIdentified → pa_stream_connect_record(monitor of the player)
+  → ~35 s later: pipewire-pulse fails the capture, Discord is not told
+player uncorks → sink input change → "cork state 0", the failed capture is kept
+```
+
+Viewers then hear every other application but not that one until the share
+restarts. It happens whenever sharing starts during a pause in a player that
+keeps one stream and corks it while paused, such as mpv or a music player.
+
+The library wraps three libpulse calls when `discord_voice.node` makes them:
+
+- `pa_stream_connect_record` gives each capture of a sink input a state callback,
+  which remembers the capture once it fails.
+- `pa_context_set_subscribe_callback` wraps Discord's event handler,
+  `PulseAudioController::OnPulseAudioEvent`, which Discord subscribes with its
+  controller as userdata. After Discord has handled a change to a sink input
+  whose capture failed, the library asks the server whether the sink input is
+  still corked. Once it plays, Discord is told the sink input was removed, so
+  `OnSinkDeleted` drops the failed capture, and the library then calls
+  `PulseAudioController::MonitorSinkInput` on the controller with the sink
+  input's info, which makes a new capture.
+- `pa_stream_disconnect` forgets a failed capture that Discord lets go.
+
+`MonitorSinkInput` is called directly because `SinkIdentified` captures a sink
+input only the first time it sees its index after sharing starts. Telling
+Discord the sink input was added again is not enough: it keeps the index in that
+set and only updates the cork state of a capture it no longer has.
+
+No Discord code is patched. The recapture is enabled only when the voice module
+imports every libpulse call it relies on, sets no stream state callback of its
+own, and has both functions under their exact symbols. The inspector's
+`recapture` line reports this. A sink input whose new captures fail three times
+in a row while it plays is left alone.
 
 ## Credits
 

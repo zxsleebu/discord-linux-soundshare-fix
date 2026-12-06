@@ -16,6 +16,8 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Install PulseAudio client headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpulse-dev
       - run: npm ci
       - run: npm run verify
       - name: Package Linux x86_64 release

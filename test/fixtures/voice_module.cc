@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+#include <pulse/context.h>
+#include <pulse/introspect.h>
+#include <pulse/stream.h>
+#include <pulse/subscribe.h>
+
 #include <cstdint>
 
 namespace discord::media {
@@ -67,3 +72,92 @@ extern "C" std::uint64_t FixtureReadAvailable(void* controller) __asm__(
 extern "C" __attribute__((visibility("default"))) std::uint64_t fixture_read_available(void* controller) {
   return FixtureReadAvailable(controller);
 }
+
+// PulseAudioController as in Discord 1.0.164-1.0.172, under the same symbols:
+// OnPulseAudioEvent gets the controller as userdata, SinkIdentified captures a
+// sink input only the first time it sees its index since sharing started, and
+// OnSinkDeleted drops a capture even when its disconnect fails. It sets no
+// stream state callback. Plain arrays, since std::map would make this module
+// impossible to unload.
+namespace discord::media::soundshare {
+
+constexpr unsigned int kSinkInputs = 16;
+
+class PulseAudioController {
+ public:
+  void Attach(pa_context* context, unsigned int sink_input);
+  static void OnPulseAudioEvent(pa_context* context, pa_subscription_event_type_t type, unsigned int index,
+                                void* userdata);
+  static void OnSinkInputInfo(pa_context* context, const pa_sink_input_info* info, int eol, void* userdata);
+  void SinkIdentified(const pa_sink_input_info* info);
+  void MonitorSinkInput(const pa_sink_input_info* info);
+  void OnSinkDeleted(unsigned int index);
+
+  int created = 0;
+  int removed = 0;
+
+ private:
+  pa_context* context_ = nullptr;
+  bool seen_[kSinkInputs] = {};
+  pa_stream* captures_[kSinkInputs] = {};
+};
+
+void PulseAudioController::Attach(pa_context* context, unsigned int sink_input) {
+  context_ = context;
+  pa_context_set_subscribe_callback(context, &PulseAudioController::OnPulseAudioEvent, this);
+  pa_operation_unref(pa_context_get_sink_input_info(context, sink_input, &OnSinkInputInfo, this));
+}
+
+void PulseAudioController::OnPulseAudioEvent(pa_context* context, pa_subscription_event_type_t type,
+                                             unsigned int index, void* userdata) {
+  auto* controller = static_cast<PulseAudioController*>(userdata);
+  if ((type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) != PA_SUBSCRIPTION_EVENT_SINK_INPUT) return;
+  if ((type & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_REMOVE) {
+    controller->OnSinkDeleted(index);
+    return;
+  }
+  pa_operation_unref(pa_context_get_sink_input_info(context, index, &OnSinkInputInfo, controller));
+}
+
+void PulseAudioController::OnSinkInputInfo(pa_context*, const pa_sink_input_info* info, int eol, void* userdata) {
+  if (eol == 0 && info != nullptr) static_cast<PulseAudioController*>(userdata)->SinkIdentified(info);
+}
+
+void PulseAudioController::SinkIdentified(const pa_sink_input_info* info) {
+  if (info->index >= kSinkInputs || seen_[info->index]) return;
+  seen_[info->index] = true;
+  MonitorSinkInput(info);
+}
+
+void PulseAudioController::MonitorSinkInput(const pa_sink_input_info* info) {
+  if (info->index >= kSinkInputs || captures_[info->index] != nullptr) return;
+  const pa_sample_spec spec{PA_SAMPLE_S16LE, 48000, 2};
+  pa_stream* stream = pa_stream_new(context_, "discord_capture", &spec, nullptr);
+  pa_stream_set_monitor_stream(stream, info->index);
+  pa_stream_connect_record(stream, nullptr, nullptr, PA_STREAM_NOFLAGS);
+  captures_[info->index] = stream;
+  ++created;
+}
+
+void PulseAudioController::OnSinkDeleted(unsigned int index) {
+  if (index >= kSinkInputs || captures_[index] == nullptr) return;
+  pa_stream_disconnect(captures_[index]);
+  captures_[index] = nullptr;
+  ++removed;
+}
+
+}  // namespace discord::media::soundshare
+
+namespace {
+discord::media::soundshare::PulseAudioController g_controller;
+}  // namespace
+
+// Starts sharing every sink input on |context|, which captures |sink_input|.
+extern "C" __attribute__((visibility("default"))) void fixture_pulse_attach(pa_context* context,
+                                                                          std::uint32_t sink_input) {
+  g_controller.Attach(context, sink_input);
+}
+
+extern "C" __attribute__((visibility("default"))) int fixture_pulse_created() { return g_controller.created; }
+
+extern "C" __attribute__((visibility("default"))) int fixture_pulse_removed() { return g_controller.removed; }
