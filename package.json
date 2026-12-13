@@ -28,6 +28,6 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "node-gyp": "13.0.2"
+    "node-gyp": "13.2.0"
   }
 }
